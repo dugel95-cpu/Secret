@@ -1,0 +1,184 @@
+from pathlib import Path
+import warnings
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+DATA_PATH = "Task1.csv"
+PLOTS_DIR = Path("eda_plots")
+PLOTS_DIR.mkdir(exist_ok=True)
+
+# ============================================================
+# ЭТАП 1. ЗАГРУЗКА ДАТАСЕТА
+# ============================================================
+data = pd.read_csv(DATA_PATH)
+print(f"Датасет загружен: {data.shape[0]} строк, {data.shape[1]} столбцов")
+print(f"Полных дубликатов строк: {data.duplicated().sum()}")
+print("\nПервые 5 строк:")
+print(data.head())
+
+# ============================================================
+# ЭТАП 2. КОЛИЧЕСТВО, ТИПЫ И БАЗОВАЯ СТАТИСТИКА
+# ============================================================
+print("\n--- info() ---")
+data.info()
+
+print("\n--- describe() для числовых столбцов ---")
+num_desc = data.describe().T[["count", "mean", "std", "min", "25%", "50%", "75%", "max"]]
+print(num_desc.round(2))
+
+print("\n--- describe() для категориальных столбцов ---")
+cat_desc = data.select_dtypes(include="object").describe().T
+print(cat_desc)
+
+# ============================================================
+# ЭТАП 3. ПРОПУСКИ: КОЛИЧЕСТВО И ГРАФИК ДО ЗАПОЛНЕНИЯ
+# ============================================================
+missing = pd.DataFrame({
+    "missing_count": data.isna().sum(),
+    "missing_pct": (data.isna().sum() / len(data) * 100).round(2),
+})
+missing = missing[missing["missing_count"] > 0].sort_values("missing_pct", ascending=False)
+print("\n--- Пропуски до заполнения ---")
+print(missing)
+
+if not missing.empty:
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    # Столбчатый график процентов пропусков
+    sns.barplot(x=missing["missing_pct"], y=missing.index, palette="viridis", ax=axes[0])
+    axes[0].set_title("Доля пропусков по столбцам (%)")
+    axes[0].set_xlabel("% пропусков")
+    axes[0].set_ylabel("Столбец")
+    for i, val in enumerate(missing["missing_pct"]):
+        axes[0].text(val + 0.5, i, f"{val:.1f}%", va="center")
+
+    # Тепловая карта пропусков (на случайной выборке 2000 строк для скорости)
+    sample_df = data[missing.index].sample(min(2000, len(data)), random_state=42)
+    sns.heatmap(sample_df.isna(), cbar=False, yticklabels=False, cmap="mako", ax=axes[1])
+    axes[1].set_title("Карта пропусков (выборка 2000 строк)")
+
+    plt.tight_layout()
+    plt.savefig(PLOTS_DIR / "01_missing_before.png", dpi=150)
+    plt.show()
+
+# ============================================================
+# ЭТАП 4. ГРАМОТНОЕ ЗАПОЛНЕНИЕ ПРОПУСКОВ И КОРРЕКЦИЯ ТИПОВ
+# ============================================================
+# 1) is_4wd: пропуск = нет полного привода (0)
+data["is_4wd"] = data["is_4wd"].fillna(0)
+
+# 2) cylinders: мода по каждой модели -> если вся модель пустая, общая мода
+cyl_mode = data.groupby("model")["cylinders"].transform(
+    lambda s: s.mode().iat[0] if s.notna().any() else np.nan
+)
+data["cylinders"] = data["cylinders"].fillna(cyl_mode).fillna(data["cylinders"].mode().iat[0])
+
+# 3) model_year: мода по каждой модели -> если пусто, общая медиана
+year_mode = data.groupby("model")["model_year"].transform(
+    lambda s: s.mode().iat[0] if s.notna().any() else np.nan
+)
+data["model_year"] = data["model_year"].fillna(year_mode).fillna(data["model_year"].median())
+
+# 4) odometer: медиана по состоянию авто (condition) -> если пусто, общая медиана
+odo_median = data.groupby("condition")["odometer"].transform("median")
+data["odometer"] = data["odometer"].fillna(odo_median).fillna(data["odometer"].median())
+
+# 5) paint_color: отдельная категория 'unknown'
+data["paint_color"] = data["paint_color"].fillna("unknown")
+
+# Приведение типов
+data["date_posted"] = pd.to_datetime(data["date_posted"], format="%Y-%m-%d")
+data["model_year"] = data["model_year"].astype(int)
+data["cylinders"] = data["cylinders"].astype(int)
+data["odometer"] = data["odometer"].astype(int)
+data["is_4wd"] = data["is_4wd"].astype(bool)
+
+# Возраст ТС (удобнее и нагляднее года для анализа выбросов)
+data["year_posted"] = data["date_posted"].dt.year
+data["vehicle_age"] = (data["year_posted"] - data["model_year"] + 1).clip(lower=1)
+
+print("\n--- Пропуски после заполнения ---")
+print(data.isna().sum())
+
+# График проверки, что пропусков больше нет
+fig, ax = plt.subplots(figsize=(10, 3))
+sns.heatmap(data.isna().sample(min(1000, len(data)), random_state=42), cbar=False, yticklabels=False, ax=ax)
+ax.set_title("Проверка пропусков после заполнения (всё должно быть одного цвета)")
+plt.tight_layout()
+plt.savefig(PLOTS_DIR / "02_missing_after.png", dpi=150)
+plt.show()
+
+# ============================================================
+# ЭТАП 5. ВЫБРОСЫ ДО ОЧИСТКИ (ГРАФИКИ + РАСЧЁТ IQR)
+# ============================================================
+outlier_cols = ["price", "vehicle_age", "odometer", "days_listed"]
+
+fig, axes = plt.subplots(len(outlier_cols), 2, figsize=(14, 14))
+for i, col in enumerate(outlier_cols):
+    sns.boxplot(x=data[col], color="salmon", ax=axes[i, 0])
+    axes[i, 0].set_title(f"{col} — Boxplot (ДО очистки)")
+
+    sns.histplot(data[col], bins=50, kde=True, color="salmon", ax=axes[i, 1])
+    axes[i, 1].set_title(f"{col} — Гистограмма (ДО очистки)")
+
+plt.tight_layout()
+plt.savefig(PLOTS_DIR / "03_outliers_before.png", dpi=150)
+plt.show()
+
+def iqr_bounds(series: pd.Series, k: float = 1.5) -> tuple[float, float]:
+    q1, q3 = series.quantile(0.25), series.quantile(0.75)
+    iqr = q3 - q1
+    return q1 - k * iqr, q3 + k * iqr
+
+print("\n--- Расчёт границ выбросов по правилу 1.5 * IQR ---")
+bounds = {}
+for col in outlier_cols:
+    low, high = iqr_bounds(data[col])
+    bounds[col] = (low, high)
+    n_out = ((data[col] < low) | (data[col] > high)).sum()
+    print(f"{col:12s}: low={low:10.1f} | high={high:10.1f} | выбросов={n_out} ({n_out / len(data) * 100:.2f}%)")
+
+# ============================================================
+# ЭТАП 6. УДАЛЕНИЕ ВЫБРОСОВ И СРАВНЕНИЕ ДО/ПОСЛЕ
+# ============================================================
+# Убираем явные заглушки (price < 100) и верхние хвосты по IQR
+mask = (
+    (data["price"] >= 100)
+    & (data["price"] <= bounds["price"][1])
+    & (data["vehicle_age"] <= bounds["vehicle_age"][1])
+    & (data["odometer"] <= bounds["odometer"][1])
+    & (data["days_listed"] <= bounds["days_listed"][1])
+    & (data["cylinders"].between(3, 12))
+)
+data_clean = data.loc[mask].copy()
+
+removed = len(data) - len(data_clean)
+print(f"\nИсходно строк: {len(data)}")
+print(f"После очистки: {len(data_clean)}")
+print(f"Удалено: {removed} ({removed / len(data) * 100:.2f}%)")
+
+print("\n--- describe() ПОСЛЕ очистки выбросов ---")
+print(data_clean[outlier_cols].describe().T[["count", "mean", "std", "min", "50%", "max"]].round(2))
+
+# Графики после очистки выбросов
+fig, axes = plt.subplots(len(outlier_cols), 2, figsize=(14, 14))
+for i, col in enumerate(outlier_cols):
+    sns.boxplot(x=data_clean[col], color="steelblue", ax=axes[i, 0])
+    axes[i, 0].set_title(f"{col} — Boxplot (ПОСЛЕ очистки)")
+
+    sns.histplot(data_clean[col], bins=40, kde=True, color="steelblue", ax=axes[i, 1])
+    axes[i, 1].set_title(f"{col} — Гистограмма (ПОСЛЕ очистки)")
+
+plt.tight_layout()
+plt.savefig(PLOTS_DIR / "04_outliers_after.png", dpi=150)
+plt.show()
+
+# Сохранение чистого датасета для следующих шагов (корреляции и обучение моделей)
+data_clean.to_csv("Task1_clean.csv", index=False)
+print("\nГотово! Графики сохранены в eda_plots/, чистые данные — в Task1_clean.csv")

@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Literal
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import (
+    GradientBoostingClassifier,
+    GradientBoostingRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    f1_score,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import StratifiedKFold, KFold, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, RobustScaler
+
+# ==================== НАСТРОЙКИ ПОД ВАРИАНТ ====================
+DATA_PATH = Path("data.csv")
+TARGET_COL = "target"          # имя целевого столбца
+TASK: Literal["classification", "regression"] = "classification"
+DROP_COLS: list[str] = []     # например, ["id"]
+ARTIFACTS_DIR = Path("artifacts")
+RANDOM_STATE = 42
+TEST_SIZE = 0.2
+# ===============================================================
+
+
+def run_eda(df: pd.DataFrame, target_col: str, out_dir: Path) -> dict:
+    """Базовый EDA: формы, типы, пропуски, describe, выбросы по IQR."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Shape: {df.shape}")
+    print("\n--- dtypes ---")
+    print(df.dtypes.value_counts())
+
+    missing = df.isna().sum()
+    missing_pct = (missing / len(df) * 100).round(2)
+    missing_df = pd.DataFrame({"missing": missing, "pct": missing_pct})
+    print("\n--- missing (top 15) ---")
+    print(missing_df[missing_df["missing"] > 0].sort_values("missing", ascending=False).head(15))
+
+    num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c != target_col]
+    cat_cols = [c for c in df.select_dtypes(exclude=[np.number]).columns if c != target_col]
+
+    num_desc = df[num_cols].describe().T if num_cols else pd.DataFrame()
+    cat_desc = df[cat_cols].describe().T if cat_cols else pd.DataFrame()
+
+    if not num_desc.empty:
+        print("\n--- numeric describe ---")
+        print(num_desc[["count", "mean", "std", "min", "50%", "max"]].head(15))
+    if not cat_desc.empty:
+        print("\n--- categorical describe ---")
+        print(cat_desc[["count", "unique", "top", "freq"]].head(15))
+
+    # Оценка выбросов по правилу 1.5 * IQR (не удаляем молча до сплита, только смотрим)
+    outliers_report: dict[str, dict] = {}
+    for col in num_cols:
+        s = df[col].dropna()
+        if s.empty:
+            continue
+        q1, q3 = s.quantile(0.25), s.quantile(0.75)
+        iqr = q3 - q1
+        if iqr == 0:
+            continue
+        low, high = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        mask = (s < low) | (s > high)
+        cnt = int(mask.sum())
+        if cnt > 0:
+            outliers_report[col] = {
+                "count": cnt,
+                "pct": round(cnt / len(s) * 100, 2),
+                "lower": float(low),
+                "upper": float(high),
+            }
+
+    print(f"\nColumns with IQR outliers: {len(outliers_report)}")
+    num_desc.to_csv(out_dir / "describe_numeric.csv")
+    cat_desc.to_csv(out_dir / "describe_categorical.csv")
+    (out_dir / "outliers_iqr.json").write_text(json.dumps(outliers_report, indent=2, ensure_ascii=False))
+
+    return {
+        "n_rows": int(df.shape[0]),
+        "n_cols": int(df.shape[1]),
+        "duplicates": int(df.duplicated().sum()),
+        "num_cols": num_cols,
+        "cat_cols": cat_cols,
+        "outliers_iqr": outliers_report,
+    }
+
+
+def build_preprocessor(num_cols: list[str], cat_cols: list[str]) -> ColumnTransformer:
+    """
+    Импутация + RobustScaler для устойчивости к выбросам.
+    Для линейных/деревьев OneHotEncoder(handle_unknown='ignore') безопасен на тесте.
+    """
+    num_pipe = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", RobustScaler()),
+        ]
+    )
+    cat_pipe = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("ohe", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ]
+    )
+    return ColumnTransformer(
+        transformers=[
+            ("num", num_pipe, num_cols),
+            ("cat", cat_pipe, cat_cols),
+        ],
+        remainder="drop",
+    )
+
+
+def get_models(task: str) -> dict[str, object]:
+    if task == "classification":
+        return {
+            "logreg": LogisticRegression(max_iter=1000, class_weight="balanced"),
+            "rf": RandomForestClassifier(
+                n_estimators=300, random_state=RANDOM_STATE, n_jobs=-1, class_weight="balanced"
+            ),
+            "gb": GradientBoostingClassifier(random_state=RANDOM_STATE),
+        }
+    if task == "regression":
+        return {
+            "ridge": Ridge(alpha=1.0),
+            "rf": RandomForestRegressor(n_estimators=300, random_state=RANDOM_STATE, n_jobs=-1),
+            "gb": GradientBoostingRegressor(random_state=RANDOM_STATE),
+        }
+    raise ValueError(f"Unsupported task: {task}")
+
+
+def main() -> None:
+    df = pd.read_csv(DATA_PATH)
+    df = df.drop(columns=[c for c in DROP_COLS if c in df.columns]).drop_duplicates()
+
+    eda_summary = run_eda(df, TARGET_COL, ARTIFACTS_DIR / "eda")
+
+    X = df.drop(columns=[TARGET_COL])
+    y = df[TARGET_COL]
+
+    # Если таргет строковый при классификации — приводим к кодам аккуратно через stratify
+    stratify = y if (TASK == "classification" and y.nunique() > 1) else None
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=stratify
+    )
+
+    preprocessor = build_preprocessor(eda_summary["num_cols"], eda_summary["cat_cols"])
+    models = get_models(TASK)
+
+    scoring = "f1_weighted" if (TASK == "classification" and y.nunique() > 2) else (
+        "roc_auc" if TASK == "classification" else "neg_root_mean_squared_error"
+    )
+    cv = (
+        StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+        if TASK == "classification"
+        else KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    )
+
+    cv_results: dict[str, dict[str, float]] = {}
+    best_name = ""
+    best_score = -np.inf
+    best_pipeline: Pipeline | None = None
+
+    for name, estimator in models.items():
+        pipe = Pipeline(steps=[("prep", preprocessor), ("model", estimator)])
+        scores = cross_val_score(pipe, X_train, y_train, cv=cv, scoring=scoring, n_jobs=-1)
+        mean_score = float(np.mean(scores))
+        cv_results[name] = {
+            "cv_mean": mean_score,
+            "cv_std": float(np.std(scores)),
+        }
+        print(f"[{name}] CV ({scoring}): {mean_score:.4f} +/- {np.std(scores):.4f}")
+        if mean_score > best_score:
+            best_score = mean_score
+            best_name = name
+            best_pipeline = pipe
+
+    assert best_pipeline is not None
+    best_pipeline.fit(X_train, y_train)
+    preds = best_pipeline.predict(X_test)
+
+    metrics: dict[str, object] = {"best_model": best_name, "cv_results": cv_results}
+
+    if TASK == "classification":
+        metrics["accuracy"] = float(accuracy_score(y_test, preds))
+        metrics["f1_weighted"] = float(f1_score(y_test, preds, average="weighted"))
+        if hasattr(best_pipeline, "predict_proba") and y.nunique() == 2:
+            proba = best_pipeline.predict_proba(X_test)[:, 1]
+            pos_label = sorted(y.unique())[-1]
+            y_bin = (y_test == pos_label).astype(int)
+            metrics["roc_auc"] = float(roc_auc_score(y_bin, proba))
+        print("\n--- Classification report ---")
+        print(classification_report(y_test, preds))
+    else:
+        rmse = float(np.sqrt(mean_squared_error(y_test, preds)))
+        metrics["rmse"] = rmse
+        metrics["mae"] = float(mean_absolute_error(y_test, preds))
+        metrics["r2"] = float(r2_score(y_test, preds))
+        print(f"\nTest RMSE: {rmse:.4f} | MAE: {metrics['mae']:.4f} | R2: {metrics['r2']:.4f}")
+
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    model_path = ARTIFACTS_DIR / f"best_model_{best_name}.joblib"
+    joblib.dump(best_pipeline, model_path)
+    (ARTIFACTS_DIR / "metrics.json").write_text(json.dumps(metrics, indent=2, ensure_ascii=False))
+    (ARTIFACTS_DIR / "eda_summary.json").write_text(json.dumps(eda_summary, indent=2, ensure_ascii=False))
+    print(f"\nSaved best model ({best_name}) to {model_path}")
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    main()

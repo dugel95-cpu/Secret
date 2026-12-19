@@ -1,0 +1,212 @@
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# ============================================================
+# 1.1 ИНИЦИАЛИЗАЦИЯ И ЗАГРУЗКА ДАННЫХ
+# ============================================================
+DATA_PATH = "Task1.csv"
+data = pd.read_csv(DATA_PATH)
+
+print(f"Размер исходного датасета: {data.shape}")
+print(f"Полных дубликатов: {data.duplicated().sum()}")
+print("\n--- info() ---")
+data.info()
+
+print("\n--- describe() (числовые) ---")
+print(data.describe().T[["count", "mean", "std", "min", "25%", "50%", "75%", "max"]])
+
+print("\n--- Пропуски (%) ---")
+missing_pct = (data.isna().sum() / len(data) * 100).sort_values(ascending=False)
+print(missing_pct[missing_pct > 0].round(2))
+
+# ============================================================
+# 1.2 ОБРАБОТКА ПРОПУЩЕННЫХ ЗНАЧЕНИЙ
+# ============================================================
+# 1) is_4wd: отсутствие значения означает отсутствие полного привода (0)
+data["is_4wd"] = data["is_4wd"].fillna(0)
+
+# 2) cylinders: мода по каждой модели (если вся модель пуста — общая мода)
+cyl_mode_by_model = data.groupby("model")["cylinders"].transform(
+    lambda x: x.mode().iat[0] if x.notna().any() else np.nan
+)
+data["cylinders"] = data["cylinders"].fillna(cyl_mode_by_model)
+data["cylinders"] = data["cylinders"].fillna(data["cylinders"].mode().iat[0])
+
+# 3) model_year: мода по каждой модели (если вся модель пуста — общая медиана)
+year_mode_by_model = data.groupby("model")["model_year"].transform(
+    lambda x: x.mode().iat[0] if x.notna().any() else np.nan
+)
+data["model_year"] = data["model_year"].fillna(year_mode_by_model)
+data["model_year"] = data["model_year"].fillna(data["model_year"].median())
+
+# 4) odometer: медиана в разрезе состояния (condition), затем общая медиана
+odo_median_by_cond = data.groupby("condition")["odometer"].transform("median")
+data["odometer"] = data["odometer"].fillna(odo_median_by_cond)
+data["odometer"] = data["odometer"].fillna(data["odometer"].median())
+
+# 5) paint_color: явная категория 'unknown'
+data["paint_color"] = data["paint_color"].fillna("unknown")
+
+print("\nПропуски после заполнения:")
+print(data.isna().sum()[data.isna().sum() > 0])
+
+# ============================================================
+# 1.3 КОРРЕКЦИЯ ТИПОВ ДАННЫХ
+# ============================================================
+data["date_posted"] = pd.to_datetime(data["date_posted"], format="%Y-%m-%d")
+data["model_year"] = data["model_year"].astype(int)
+data["cylinders"] = data["cylinders"].astype(int)
+data["odometer"] = data["odometer"].astype(int)
+data["is_4wd"] = data["is_4wd"].astype(bool)
+
+# ============================================================
+# 1.4 ОБОГАЩЕНИЕ ДАННЫХ (FEATURE ENGINEERING)
+# ============================================================
+data["day_posted"] = data["date_posted"].dt.day_name()
+data["month_posted"] = data["date_posted"].dt.month_name()
+data["year_posted"] = data["date_posted"].dt.year
+
+# Возраст ТС на момент публикации (+1 год, минимум 1 чтобы не делить на 0)
+data["vehicle_age"] = (data["year_posted"] - data["model_year"] + 1).clip(lower=1)
+
+# Средний пробег в год
+data["avg_mileage"] = (data["odometer"] / data["vehicle_age"]).round().astype(int)
+
+# Числовой код состояния (удобно для корреляции и графиков)
+condition_map = {
+    "salvage": 0,
+    "fair": 1,
+    "good": 2,
+    "excellent": 3,
+    "like new": 4,
+    "new": 5,
+}
+data["condition_num"] = data["condition"].map(condition_map)
+
+# ============================================================
+# 1.5 ПРОВЕРКА ДАННЫХ ПОСЛЕ ПРЕДОБРАБОТКИ
+# ============================================================
+assert data.isna().sum().sum() == 0, "Остались незаполненные пропуски!"
+print("\n--- info() после предобработки и обогащения ---")
+data.info()
+
+# ============================================================
+# 1.6 ИССЛЕДОВАНИЕ ОСНОВНЫХ ПАРАМЕТРОВ (ДО ОЧИСТКИ ВЫБРОСОВ)
+# ============================================================
+main_cols = ["price", "vehicle_age", "odometer", "cylinders", "condition_num"]
+fig, axes = plt.subplots(2, 3, figsize=(16, 9))
+axes = axes.ravel()
+for i, col in enumerate(main_cols):
+    sns.histplot(data[col], bins=50, kde=True, ax=axes[i])
+    axes[i].set_title(f"Распределение {col} (сырые данные)")
+axes[-1].axis("off")
+plt.tight_layout()
+plt.savefig("eda_raw_distributions.png", dpi=150)
+plt.close()
+
+# ============================================================
+# 1.7 ИЗУЧЕНИЕ И ОБРАБОТКА ВЫБРОСОВ (IQR + ЗДРАВЫЙ СМЫСЛ)
+# ============================================================
+def iqr_bounds(series: pd.Series, k: float = 1.5) -> tuple[float, float]:
+    q1, q3 = series.quantile(0.25), series.quantile(0.75)
+    iqr = q3 - q1
+    return q1 - k * iqr, q3 + k * iqr
+
+outlier_cols = ["price", "vehicle_age", "odometer", "days_listed"]
+print("\n--- Границы выбросов по IQR ---")
+bounds = {}
+for col in outlier_cols:
+    low, high = iqr_bounds(data[col])
+    bounds[col] = (low, high)
+    cnt = ((data[col] < low) | (data[col] > high)).sum()
+    print(f"{col:12s}: low={low:10.1f}, high={high:10.1f}, выбросов={cnt} ({cnt/len(data)*100:.2f}%)")
+
+# Фильтрация: отсекаем явные заглушки (price < 100) и хвосты по IQR
+mask = (
+    (data["price"] >= 100)
+    & (data["price"] <= bounds["price"][1])
+    & (data["vehicle_age"] <= bounds["vehicle_age"][1])
+    & (data["odometer"] <= bounds["odometer"][1])
+    & (data["cylinders"].between(3, 12))
+)
+df_clean = data.loc[mask].copy()
+removed_pct = (1 - len(df_clean) / len(data)) * 100
+print(f"\nОсталось строк после очистки выбросов: {len(df_clean)} из {len(data)} (удалено {removed_pct:.2f}%)")
+
+# ============================================================
+# 1.8 ИССЛЕДОВАНИЕ ОСНОВНЫХ ПАРАМЕТРОВ БЕЗ ВЫБРОСОВ
+# ============================================================
+fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+for ax, col in zip(axes.ravel(), ["price", "vehicle_age", "odometer", "cylinders"]):
+    sns.histplot(df_clean[col], bins=40, kde=True, ax=ax, color="steelblue")
+    ax.set_title(f"{col} (без выбросов)")
+plt.tight_layout()
+plt.savefig("eda_clean_distributions.png", dpi=150)
+plt.close()
+
+# ============================================================
+# 1.9 СРОК ДЕЙСТВИЯ РЕКЛАМЫ (days_listed)
+# ============================================================
+print("\n--- days_listed (чистые данные) ---")
+print(df_clean["days_listed"].describe())
+fast_q = df_clean["days_listed"].quantile(0.10)
+slow_q = df_clean["days_listed"].quantile(0.90)
+print(f"Быстрые продажи (<=10% перцентиль): <= {fast_q:.0f} дн.")
+print(f"Долгие продажи (>=90% перцентиль): >= {slow_q:.0f} дн.")
+
+# ============================================================
+# 1.10 СРЕДНЯЯ ЦЕНА И ЧИСЛО ОБЪЯВЛЕНИЙ ПО ТИПУ ТС
+# ============================================================
+type_stats = (
+    df_clean.groupby("type")
+    .agg(ads_count=("price", "count"), mean_price=("price", "mean"), median_price=("price", "median"))
+    .sort_values("ads_count", ascending=False)
+)
+print("\n--- Статистика по типам ТС ---")
+print(type_stats.round(1))
+
+# ============================================================
+# 1.11 ЦЕНОВЫЕ ФАКТОРЫ (КОРРЕЛЯЦИИ И КАТЕГОРИАЛЬНЫЕ СРЕЗЫ)
+# ============================================================
+num_corr_cols = ["price", "vehicle_age", "odometer", "avg_mileage", "cylinders", "condition_num", "is_4wd"]
+corr = df_clean[num_corr_cols].corr()
+print("\n--- Корреляция с price ---")
+print(corr["price"].sort_values(ascending=False).round(3))
+
+plt.figure(figsize=(8, 6))
+sns.heatmap(corr, annot=True, fmt=".2f", cmap="coolwarm", center=0)
+plt.title("Корреляционная матрица (чистые данные)")
+plt.tight_layout()
+plt.savefig("eda_corr_heatmap.png", dpi=150)
+plt.close()
+
+# Категориальные факторы (берём только категории с >= 50 объявлениями)
+for cat in ["transmission", "paint_color", "fuel"]:
+    valid = df_clean[cat].value_counts()
+    valid_keys = valid[valid >= 50].index
+    plt.figure(figsize=(10, 5))
+    order = (
+        df_clean[df_clean[cat].isin(valid_keys)]
+        .groupby(cat)["price"]
+        .median()
+        .sort_values(ascending=False)
+        .index
+    )
+    sns.boxplot(data=df_clean[df_clean[cat].isin(valid_keys)], x=cat, y="price", order=order)
+    plt.xticks(rotation=30)
+    plt.title(f"Зависимость цены от {cat} (>= 50 объявлений)")
+    plt.tight_layout()
+    plt.savefig(f"eda_price_by_{cat}.png", dpi=150)
+    plt.close()
+
+# ============================================================
+# 1.12 СОХРАНЕНИЕ ОЧИЩЕННОГО ДАТАСЕТА ДЛЯ ОБУЧЕНИЯ МОДЕЛЕЙ
+# ============================================================
+df_clean.to_csv("Task1_clean.csv", index=False)
+print("\nОчищенный датасет сохранён в Task1_clean.csv")

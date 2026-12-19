@@ -1,0 +1,9 @@
+1. Универсально для всего датафрейма (самый быстрый вариант перед ML)
+Если нужно за пару строк перекодировать все строковые/категориальные колонки в целые числа:
+cat_cols = df.select_dtypes(include=["object", "category"]).columns
+df[cat_cols] = df[cat_cols].apply(lambda col: col.astype("category").cat.codes)
+
+
+2. Если порядок категорий важен (например, condition)
+cond_map = {"salvage": 0, "fair": 1, "good": 2, "excellent": 3, "like new": 4, "new": 5}
+df["condition_num"] = df["condition"].map(cond_map)
